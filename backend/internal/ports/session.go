@@ -30,6 +30,9 @@ type SpawnConfig struct {
 	// through `ao spawn`. The daemon validates this reference and derives any
 	// inherited settings itself; callers never supply an inherited policy.
 	ParentSessionID domain.SessionID
+	// ParentAutomationRunID records a dispatcher's run separately from the
+	// child's primary run identity. The service derives it from the stored parent.
+	ParentAutomationRunID *domain.AutomationRunID
 	// CreatedBy names an unattended source the daemon cannot infer from the
 	// other fields (tracker intake sets automation). Empty derives it: an
 	// AutomationRunID is scheduled, a parent orchestrator is orchestrator, any

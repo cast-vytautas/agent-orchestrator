@@ -386,6 +386,7 @@ type Store interface {
 	SetSessionPRFooter(ctx context.Context, id domain.SessionID, footer bool) error
 	SessionPRFooter(ctx context.Context, id domain.SessionID) (footer, recorded bool, err error)
 	CreateSession(ctx context.Context, rec domain.SessionRecord) (domain.SessionRecord, error)
+	SetSessionAutomationRun(ctx context.Context, id domain.SessionID, runID domain.AutomationRunID) error
 	CreateAutomationSession(ctx context.Context, rec domain.SessionRecord) (domain.SessionRecord, bool, error)
 	CreateClientRequestSession(ctx context.Context, rec domain.SessionRecord) (domain.SessionRecord, bool, error)
 	GetSessionByClientRequestID(ctx context.Context, id string) (domain.SessionRecord, bool, error)
@@ -1458,6 +1459,18 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		}
 	}
 	id := rec.ID
+	if cfg.ParentAutomationRunID != nil {
+		if err := m.store.SetSessionAutomationRun(ctx, id, *cfg.ParentAutomationRunID); err != nil {
+			if prep != nil {
+				cleanupCtx, cancel := spawnRollbackContext(ctx)
+				m.discardClaimedTaskPreparation(cleanupCtx, prep)
+				cancel()
+			} else {
+				m.rollbackSpawnSeedRowAfterFailure(ctx, id)
+			}
+			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCreate, fmt.Errorf("associate automation child with run %s: %w", *cfg.ParentAutomationRunID, err))
+		}
+	}
 	if m.agentAccounts != nil || cfg.AgentAccountID != "" {
 		err := ports.ErrAgentAccountUnknown
 		if m.agentAccounts != nil {

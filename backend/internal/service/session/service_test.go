@@ -3279,6 +3279,49 @@ func TestSpawnOrchestratorCleanRetireNoticeIsBranchNeutral(t *testing.T) {
 	}
 }
 
+func TestSpawnWorkerInheritsParentAutomationRun(t *testing.T) {
+	runID := domain.AutomationRunID("run-1")
+	for _, tc := range []struct {
+		name        string
+		scheduled   bool
+		wantRunID   *domain.AutomationRunID
+		description string
+	}{
+		{name: "scheduled dispatcher", scheduled: true, wantRunID: &runID, description: "inherits separate run membership"},
+		{name: "manual parent", description: "does not inherit run membership"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer"}
+			parent := domain.SessionRecord{ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker}
+			if tc.scheduled {
+				parent.AutomationRunID = &runID
+			}
+			st.sessions[parent.ID] = parent
+			fc := &fakeCommander{}
+			svc := NewWithDeps(Deps{Manager: fc, Store: st})
+
+			_, _, _, err := svc.Spawn(context.Background(), ports.SpawnConfig{
+				ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
+				ParentSessionID: parent.ID, Prompt: "Report done",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fc.spawnedCfg.AutomationRunID != nil {
+				t.Fatalf("child primary run = %q, want nil; %s", *fc.spawnedCfg.AutomationRunID, tc.description)
+			}
+			got := fc.spawnedCfg.ParentAutomationRunID
+			switch {
+			case tc.wantRunID == nil && got != nil:
+				t.Fatalf("inherited run = %q, want nil; %s", *got, tc.description)
+			case tc.wantRunID != nil && (got == nil || *got != *tc.wantRunID):
+				t.Fatalf("inherited run = %v, want %q; %s", got, *tc.wantRunID, tc.description)
+			}
+		})
+	}
+}
+
 // TestSpawnUnknownProjectReturns404 covers Bug 1: an HTTP spawn for an
 // unregistered projectId must surface PROJECT_NOT_FOUND (apierr.NotFound)
 // BEFORE any session row is created, so no orphan terminated row is left

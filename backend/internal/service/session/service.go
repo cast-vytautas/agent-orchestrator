@@ -655,6 +655,16 @@ func (s *Service) spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Sess
 		}
 	}
 	cfg = s.withIssueContext(ctx, cfg, project)
+	if cfg.Kind == domain.KindWorker && cfg.AutomationRunID == nil && cfg.ParentSessionID != "" {
+		parent, ok, lookupErr := s.store.GetSession(ctx, cfg.ParentSessionID)
+		if lookupErr != nil {
+			return domain.Session{}, 0, 0, fmt.Errorf("load parent session %s: %w", cfg.ParentSessionID, lookupErr)
+		}
+		if ok && parent.ProjectID == cfg.ProjectID && parent.AutomationRunID != nil {
+			runID := *parent.AutomationRunID
+			cfg.ParentAutomationRunID = &runID
+		}
+	}
 	rec, promptBytes, systemPromptBytes, err := s.spawnWithTelemetry(ctx, cfg, project)
 	if err != nil {
 		s.invalidateAgentReadinessAfterLaunchFailure(cfg.Harness, err)

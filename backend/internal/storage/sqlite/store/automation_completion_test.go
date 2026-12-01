@@ -121,6 +121,109 @@ func TestAutomationTerminalCompletionRequiresCurrentSettledDoneReport(t *testing
 	check(now.Add(time.Hour), false)
 }
 
+func TestCompletedDispatcherChildIsSelectedForLateCleanup(t *testing.T) {
+	const unfinished = "Did not finish before the next scheduled run"
+	ctx := context.Background()
+	s := newTestStore(t)
+	seedProject(t, s, "scheduled")
+	now := time.Date(2026, time.December, 1, 15, 0, 0, 0, time.UTC)
+	if _, err := s.CreateAutomation(ctx, domain.Automation{
+		ID: "automation", ProjectID: "scheduled", DisplayName: "Dispatch", Prompt: "Delegate",
+		Kind: domain.KindWorker, RRuleText: "FREQ=HOURLY", Timezone: "UTC", Enabled: true,
+		NextRunAt: now.Add(time.Hour), CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	completedRunID := domain.AutomationRunID("completed-run")
+	activeRunID := domain.AutomationRunID("active-run")
+	for _, runID := range []domain.AutomationRunID{completedRunID, activeRunID} {
+		if _, _, err := s.CreateAutomationRun(ctx, domain.AutomationRun{
+			ID: runID, AutomationID: "automation", ScheduledFor: now.Add(-time.Hour),
+			Status: domain.AutomationRunSpawning, AttemptCount: 1,
+			CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dispatcherRecord := sampleRecord("scheduled")
+	dispatcherRecord.Kind = domain.KindWorker
+	dispatcherRecord.Activity.State = domain.ActivityActive
+	dispatcherRecord.AutomationRunID = &completedRunID
+	dispatcherRecord.CreatedAt, dispatcherRecord.UpdatedAt = now.Add(-time.Hour), now
+	dispatcher, err := s.CreateSession(ctx, dispatcherRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := s.MarkAutomationRunRunning(ctx, completedRunID, dispatcher.ID, now.Add(-time.Hour)); err != nil || !applied {
+		t.Fatalf("mark dispatcher running: applied=%v err=%v", applied, err)
+	}
+	if applied, err := s.CompleteAutomationRun(ctx, completedRunID, now); err != nil || !applied {
+		t.Fatalf("complete dispatcher: applied=%v err=%v", applied, err)
+	}
+
+	newIdleChild := func() domain.SessionRecord {
+		t.Helper()
+		rec := sampleRecord("scheduled")
+		rec.Kind = domain.KindWorker
+		rec.Activity.State = domain.ActivityIdle
+		rec.CreatedAt, rec.UpdatedAt = now.Add(-time.Minute), now
+		child, err := s.CreateSession(ctx, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return child
+	}
+	firstChild := newIdleChild()
+	secondChild := newIdleChild()
+	assertCandidates := func(stage string, want ...domain.SessionID) {
+		t.Helper()
+		ids, err := s.ListUnfinishedIdleAutomationWorkers(ctx, unfinished, now.Add(-30*time.Minute), 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[domain.SessionID]bool, len(ids))
+		for _, id := range ids {
+			got[id] = true
+		}
+		if len(got) != len(want) || len(ids) != len(want) {
+			t.Fatalf("%s candidates=%v, want %v", stage, ids, want)
+		}
+		for _, id := range want {
+			if !got[id] {
+				t.Fatalf("%s candidates=%v, missing %s", stage, ids, id)
+			}
+		}
+	}
+
+	// Manual idle workers have no ownership until the internal relation is saved.
+	assertCandidates("unlinked")
+	if err := s.SetSessionAutomationRun(ctx, firstChild.ID, completedRunID); err != nil {
+		t.Fatal(err)
+	}
+	assertCandidates("first linked child", firstChild.ID)
+	if err := s.SetSessionAutomationRun(ctx, secondChild.ID, completedRunID); err != nil {
+		t.Fatal(err)
+	}
+	assertCandidates("multiple children", firstChild.ID, secondChild.ID)
+
+	for _, runID := range []domain.AutomationRunID{completedRunID, activeRunID, ""} {
+		if err := s.SetSessionAutomationRun(ctx, firstChild.ID, runID); err == nil {
+			t.Fatalf("second assignment to %q succeeded; an existing relation must not be rewritten", runID)
+		}
+	}
+	assertCandidates("duplicate assignments", firstChild.ID, secondChild.ID)
+	for _, child := range []domain.SessionRecord{firstChild, secondChild} {
+		stored, ok, err := s.GetSession(ctx, child.ID)
+		if err != nil || !ok {
+			t.Fatalf("read child %s: ok=%v err=%v", child.ID, ok, err)
+		}
+		if stored.AutomationRunID != nil {
+			t.Fatalf("child %s primary run = %q, want nil", child.ID, *stored.AutomationRunID)
+		}
+	}
+}
+
 func TestUnfinishedIdleAutomationWorkersSelectsOnlyRecentFailedWorkers(t *testing.T) {
 	const unfinished = "Did not finish before the next scheduled run"
 	now := time.Date(2026, time.November, 8, 3, 30, 0, 0, time.UTC)
@@ -143,7 +246,7 @@ func TestUnfinishedIdleAutomationWorkersSelectsOnlyRecentFailedWorkers(t *testin
 		{name: "terminated", mutate: func(s *domain.SessionRecord) { s.IsTerminated = true }},
 		{name: "different failure", failure: "Agent crashed"},
 		{name: "run active", outcome: "running"},
-		{name: "run completed", outcome: "completed"},
+		{name: "run completed", outcome: "completed", wantCandidate: true},
 		{name: "session origin detached", detach: true},
 		{name: "run session mismatch", linkOther: true},
 	} {

@@ -242,6 +242,12 @@ type AutomationRun struct {
 	DedupeKey      sql.NullString
 }
 
+type AutomationRunChild struct {
+	SessionID       string
+	AutomationRunID string
+	CreatedAt       time.Time
+}
+
 type AwakeState struct {
 	ID       int64
 	Document string

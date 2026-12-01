@@ -559,8 +559,27 @@ func (s *Store) ListAutomationRuns(ctx context.Context, filter domain.Automation
 	return domain.AutomationRunPage{Items: items, Total: total}, nil
 }
 
-// ListUnfinishedIdleAutomationWorkers returns mutually linked, recent idle
-// workers whose historical runs failed at supersession, newest runs first.
+// SetSessionAutomationRun associates a non-primary child with its dispatcher's
+// run. It never assigns the child's primary sessions.automation_run_id.
+func (s *Store) SetSessionAutomationRun(ctx context.Context, id domain.SessionID, runID domain.AutomationRunID) error {
+	if runID == "" {
+		return fmt.Errorf("set session automation run: run id is required")
+	}
+	affected, err := s.qw.SetSessionAutomationRun(ctx, gen.SetSessionAutomationRunParams{
+		SessionID: string(id), AutomationRunID: string(runID), CreatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		return fmt.Errorf("set session automation run: %w", err)
+	}
+	if affected != 1 {
+		return fmt.Errorf("set session automation run: child relationship already exists for session %s", id)
+	}
+	return nil
+}
+
+// ListUnfinishedIdleAutomationWorkers returns recent idle workers linked to a
+// completed or exactly supersession-failed run, newest runs first. Membership
+// can come from the primary session or the separate child relation.
 func (s *Store) ListUnfinishedIdleAutomationWorkers(ctx context.Context, failure string, updatedSince time.Time, limit int64) ([]domain.SessionID, error) {
 	ids, err := s.qr.ListUnfinishedIdleAutomationWorkers(ctx, gen.ListUnfinishedIdleAutomationWorkersParams{
 		Failure: nullableString(failure), UpdatedSince: updatedSince, PageLimit: limit,

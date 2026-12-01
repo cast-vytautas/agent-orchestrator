@@ -211,20 +211,34 @@ WHERE status = 'pending' AND scheduled_for <= sqlc.arg(now)
         AND newer.scheduled_for <= sqlc.arg(now)
   );
 
--- Workers whose runs failed at supersession may finish afterward. Select only
--- their mutually linked, recent idle sessions for a post-start readiness check.
+-- Associate an additional spawned child without claiming the run's primary session.
+-- name: SetSessionAutomationRun :execrows
+INSERT INTO automation_run_children (session_id, automation_run_id, created_at)
+VALUES (?, ?, ?)
+ON CONFLICT(session_id) DO NOTHING;
+
+-- Primary and additional child workers may finish after their run becomes
+-- terminal. Select recent idle sessions for a post-start readiness check.
 -- name: ListUnfinishedIdleAutomationWorkers :many
 SELECT s.id
 FROM sessions s
-JOIN automation_runs r ON r.id = s.automation_run_id
-WHERE r.status = 'failed'
-  AND r.error_message = sqlc.arg(failure)
-  AND r.session_id = s.id
+JOIN automation_runs r ON (
+    (r.id = s.automation_run_id AND r.session_id = s.id)
+    OR EXISTS (
+        SELECT 1 FROM automation_run_children child
+        WHERE child.session_id = s.id AND child.automation_run_id = r.id
+    )
+)
+WHERE (
+    r.status = 'completed'
+    OR (r.status = 'failed' AND r.error_message = sqlc.arg(failure))
+  )
   AND s.kind = 'worker'
   AND s.is_terminated = 0
   AND s.activity_state = 'idle'
   AND s.updated_at >= sqlc.arg(updated_since)
-ORDER BY r.finished_at DESC, r.id DESC
+GROUP BY s.id
+ORDER BY MAX(r.finished_at) DESC, MAX(r.id) DESC
 LIMIT sqlc.arg(page_limit);
 
 -- Idle alone is not completion: a successful durable turn (Chat) or a settled

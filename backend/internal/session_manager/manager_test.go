@@ -94,8 +94,10 @@ type fakeStore struct {
 	updateBrowserCapabilityVerifierErr error
 	deletePrepErr                      error
 
-	createClientRequestErr error
-	promoteTaskErr         error
+	createClientRequestErr     error
+	promoteTaskErr             error
+	setSessionAutomationRunErr error
+	automationRunChildren      map[domain.SessionID]domain.AutomationRunID
 	// worktrees maps session ID to its saved worktree rows (shutdown-saved marker).
 	worktrees map[domain.SessionID][]domain.SessionWorktreeRecord
 	// sharedLog, when non-nil, receives an ordered call entry for each
@@ -111,12 +113,13 @@ func (s *fakeStore) RequireSessionLogin(_ context.Context, id domain.SessionID, 
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		sessions:      map[domain.SessionID]domain.SessionRecord{},
-		pr:            map[domain.SessionID]domain.PRFacts{},
-		projects:      map[string]domain.ProjectRecord{},
-		conversations: map[domain.SessionID]domain.ConversationRecord{},
-		workspaceRepo: map[string][]domain.WorkspaceRepoRecord{},
-		worktrees:     map[domain.SessionID][]domain.SessionWorktreeRecord{},
+		sessions:              map[domain.SessionID]domain.SessionRecord{},
+		pr:                    map[domain.SessionID]domain.PRFacts{},
+		projects:              map[string]domain.ProjectRecord{},
+		conversations:         map[domain.SessionID]domain.ConversationRecord{},
+		workspaceRepo:         map[string][]domain.WorkspaceRepoRecord{},
+		worktrees:             map[domain.SessionID][]domain.SessionWorktreeRecord{},
+		automationRunChildren: map[domain.SessionID]domain.AutomationRunID{},
 	}
 }
 func (f *fakeStore) GetProject(_ context.Context, id string) (domain.ProjectRecord, bool, error) {
@@ -179,6 +182,14 @@ func (f *fakeStore) CreateSession(_ context.Context, rec domain.SessionRecord) (
 	f.sessions[rec.ID] = rec
 	return rec, nil
 }
+func (f *fakeStore) SetSessionAutomationRun(_ context.Context, id domain.SessionID, runID domain.AutomationRunID) error {
+	if f.setSessionAutomationRunErr != nil {
+		return f.setSessionAutomationRunErr
+	}
+	f.automationRunChildren[id] = runID
+	return nil
+}
+
 func (f *fakeStore) CreateAutomationSession(ctx context.Context, rec domain.SessionRecord) (domain.SessionRecord, bool, error) {
 	for _, existing := range f.sessions {
 		if existing.AutomationRunID != nil && rec.AutomationRunID != nil && *existing.AutomationRunID == *rec.AutomationRunID {
@@ -3093,6 +3104,61 @@ func TestSpawnAutomationAdoptsOnlyCompletedLaunch(t *testing.T) {
 	}
 	if adopted.ID != first.ID || rt.created != 1 {
 		t.Fatalf("retry session=%q runtime creates=%d, want %q and 1", adopted.ID, rt.created, first.ID)
+	}
+}
+
+func TestSpawnAutomationChildSharesRunWithoutAdoptingDispatcher(t *testing.T) {
+	m, st, rt, ws := newManager()
+	runID := domain.AutomationRunID("run-1")
+	dispatcher, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		Prompt: "Dispatch work", AutomationRunID: &runID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// This is the unsafe identity-sharing behavior: primary idempotence adopts
+	// the dispatcher instead of starting a separately owned child.
+	adopted, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		ParentSessionID: dispatcher.ID, Prompt: "Child work", AutomationRunID: &runID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.ID != dispatcher.ID || rt.created != 1 {
+		t.Fatalf("primary-sharing session=%q runtime creates=%d, want dispatcher %q and 1", adopted.ID, rt.created, dispatcher.ID)
+	}
+
+	child, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		ParentSessionID: dispatcher.ID, ParentAutomationRunID: &runID, Prompt: "Report done",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.ID == dispatcher.ID || rt.created != 2 {
+		t.Fatalf("child=%q dispatcher=%q runtime creates=%d, want distinct sessions and 2 runtimes", child.ID, dispatcher.ID, rt.created)
+	}
+	if child.AutomationRunID != nil || st.sessions[child.ID].AutomationRunID != nil {
+		t.Fatalf("child primary run = %v, stored = %v, want both nil", child.AutomationRunID, st.sessions[child.ID].AutomationRunID)
+	}
+	if got := st.automationRunChildren[child.ID]; got != runID {
+		t.Fatalf("child run relation = %q, want %q", got, runID)
+	}
+
+	associationErr := errors.New("association write failed")
+	st.setSessionAutomationRunErr = associationErr
+	_, _, _, err = m.Spawn(ctx, ports.SpawnConfig{
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		ParentSessionID: dispatcher.ID, ParentAutomationRunID: &runID, Prompt: "Must not launch unlinked",
+	})
+	if !errors.Is(err, associationErr) {
+		t.Fatalf("association failure = %v, want injected error", err)
+	}
+	if len(st.sessions) != 2 || rt.created != 2 || ws.createCount != 2 {
+		t.Fatalf("failed association left sessions=%d workspaces=%d runtimes=%d, want 2, 2, 2", len(st.sessions), ws.createCount, rt.created)
 	}
 }
 

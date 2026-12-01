@@ -900,15 +900,23 @@ func (q *Queries) ListLatestAutomationRuns(ctx context.Context, automationIds []
 const listUnfinishedIdleAutomationWorkers = `-- name: ListUnfinishedIdleAutomationWorkers :many
 SELECT s.id
 FROM sessions s
-JOIN automation_runs r ON r.id = s.automation_run_id
-WHERE r.status = 'failed'
-  AND r.error_message = ?1
-  AND r.session_id = s.id
+JOIN automation_runs r ON (
+    (r.id = s.automation_run_id AND r.session_id = s.id)
+    OR EXISTS (
+        SELECT 1 FROM automation_run_children child
+        WHERE child.session_id = s.id AND child.automation_run_id = r.id
+    )
+)
+WHERE (
+    r.status = 'completed'
+    OR (r.status = 'failed' AND r.error_message = ?1)
+  )
   AND s.kind = 'worker'
   AND s.is_terminated = 0
   AND s.activity_state = 'idle'
   AND s.updated_at >= ?2
-ORDER BY r.finished_at DESC, r.id DESC
+GROUP BY s.id
+ORDER BY MAX(r.finished_at) DESC, MAX(r.id) DESC
 LIMIT ?3
 `
 
@@ -918,8 +926,8 @@ type ListUnfinishedIdleAutomationWorkersParams struct {
 	PageLimit    int64
 }
 
-// Workers whose runs failed at supersession may finish afterward. Select only
-// their mutually linked, recent idle sessions for a post-start readiness check.
+// Primary and additional child workers may finish after their run becomes
+// terminal. Select recent idle sessions for a post-start readiness check.
 func (q *Queries) ListUnfinishedIdleAutomationWorkers(ctx context.Context, arg ListUnfinishedIdleAutomationWorkersParams) ([]domain.SessionID, error) {
 	rows, err := q.db.QueryContext(ctx, listUnfinishedIdleAutomationWorkers, arg.Failure, arg.UpdatedSince, arg.PageLimit)
 	if err != nil {
@@ -1007,6 +1015,27 @@ type ReleaseAutomationRunParams struct {
 
 func (q *Queries) ReleaseAutomationRun(ctx context.Context, arg ReleaseAutomationRunParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, releaseAutomationRun, arg.ErrorMessage, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setSessionAutomationRun = `-- name: SetSessionAutomationRun :execrows
+INSERT INTO automation_run_children (session_id, automation_run_id, created_at)
+VALUES (?, ?, ?)
+ON CONFLICT(session_id) DO NOTHING
+`
+
+type SetSessionAutomationRunParams struct {
+	SessionID       string
+	AutomationRunID string
+	CreatedAt       time.Time
+}
+
+// Associate an additional spawned child without claiming the run's primary session.
+func (q *Queries) SetSessionAutomationRun(ctx context.Context, arg SetSessionAutomationRunParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setSessionAutomationRun, arg.SessionID, arg.AutomationRunID, arg.CreatedAt)
 	if err != nil {
 		return 0, err
 	}

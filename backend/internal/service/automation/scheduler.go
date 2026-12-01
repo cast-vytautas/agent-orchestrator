@@ -221,10 +221,10 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	return errors.Join(problems...)
 }
 
-// closeLateCompletedWorkers cleans runtime residue after a worker's historical
-// run failed at supersession but its completion evidence arrived afterward. It
-// deliberately runs only from post-reconciliation Tick passes, never Reconcile,
-// so a slow close cannot hold daemon startup readiness.
+// closeLateCompletedWorkers cleans runtime residue after a primary or spawned
+// child worker's run became terminal and its completion evidence is present.
+// It deliberately runs only from post-reconciliation Tick passes, never
+// Reconcile, so a slow close cannot hold daemon startup readiness.
 func (s *Service) closeLateCompletedWorkers(ctx context.Context, store schedulerStore, now time.Time) error {
 	if s.spawner == nil {
 		return nil

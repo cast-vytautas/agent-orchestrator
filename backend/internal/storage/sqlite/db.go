@@ -456,6 +456,9 @@ func migrate(db *sql.DB) (err error) {
 	if err := repairBurnedAutomationsMigrationHistory(db); err != nil {
 		return fmt.Errorf("repair burned automations migration history: %w", err)
 	}
+	if err := prepareAutomationRunChildrenMigration(db); err != nil {
+		return fmt.Errorf("prepare automation-run children migration: %w", err)
+	}
 	if err := prepareBurnedSchemaRepairs(db); err != nil {
 		return fmt.Errorf("prepare burned schema repairs: %w", err)
 	}

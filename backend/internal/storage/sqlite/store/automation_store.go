@@ -559,6 +559,18 @@ func (s *Store) ListAutomationRuns(ctx context.Context, filter domain.Automation
 	return domain.AutomationRunPage{Items: items, Total: total}, nil
 }
 
+// ListUnfinishedIdleAutomationWorkers returns mutually linked, recent idle
+// workers whose historical runs failed at supersession, newest runs first.
+func (s *Store) ListUnfinishedIdleAutomationWorkers(ctx context.Context, failure string, updatedSince time.Time, limit int64) ([]domain.SessionID, error) {
+	ids, err := s.qr.ListUnfinishedIdleAutomationWorkers(ctx, gen.ListUnfinishedIdleAutomationWorkersParams{
+		Failure: nullableString(failure), UpdatedSince: updatedSince, PageLimit: limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list unfinished idle automation workers: %w", err)
+	}
+	return ids, nil
+}
+
 // AutomationSessionReadyToComplete reads durable completion evidence. Idle
 // workers with no successful outcome, unsettled turns, or open PRs stay active.
 func (s *Store) AutomationSessionReadyToComplete(ctx context.Context, id domain.SessionID, now time.Time) (bool, error) {

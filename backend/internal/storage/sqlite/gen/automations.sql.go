@@ -897,6 +897,52 @@ func (q *Queries) ListLatestAutomationRuns(ctx context.Context, automationIds []
 	return items, nil
 }
 
+const listUnfinishedIdleAutomationWorkers = `-- name: ListUnfinishedIdleAutomationWorkers :many
+SELECT s.id
+FROM sessions s
+JOIN automation_runs r ON r.id = s.automation_run_id
+WHERE r.status = 'failed'
+  AND r.error_message = ?1
+  AND r.session_id = s.id
+  AND s.kind = 'worker'
+  AND s.is_terminated = 0
+  AND s.activity_state = 'idle'
+  AND s.updated_at >= ?2
+ORDER BY r.finished_at DESC, r.id DESC
+LIMIT ?3
+`
+
+type ListUnfinishedIdleAutomationWorkersParams struct {
+	Failure      sql.NullString
+	UpdatedSince time.Time
+	PageLimit    int64
+}
+
+// Workers whose runs failed at supersession may finish afterward. Select only
+// their mutually linked, recent idle sessions for a post-start readiness check.
+func (q *Queries) ListUnfinishedIdleAutomationWorkers(ctx context.Context, arg ListUnfinishedIdleAutomationWorkersParams) ([]domain.SessionID, error) {
+	rows, err := q.db.QueryContext(ctx, listUnfinishedIdleAutomationWorkers, arg.Failure, arg.UpdatedSince, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []domain.SessionID{}
+	for rows.Next() {
+		var id domain.SessionID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markAutomationRunRunning = `-- name: MarkAutomationRunRunning :execrows
 UPDATE automation_runs
 SET status = 'running', session_id = ?, started_at = ?,

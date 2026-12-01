@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -118,6 +119,152 @@ func TestAutomationTerminalCompletionRequiresCurrentSettledDoneReport(t *testing
 		t.Fatal(err)
 	}
 	check(now.Add(time.Hour), false)
+}
+
+func TestUnfinishedIdleAutomationWorkersSelectsOnlyRecentFailedWorkers(t *testing.T) {
+	const unfinished = "Did not finish before the next scheduled run"
+	now := time.Date(2026, time.November, 8, 3, 30, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name          string
+		mutate        func(*domain.SessionRecord)
+		failure       string
+		outcome       string
+		detach        bool
+		linkOther     bool
+		wantCandidate bool
+	}{
+		{name: "eligible", wantCandidate: true},
+		{name: "outside lookback", mutate: func(s *domain.SessionRecord) { s.UpdatedAt = now.Add(-31 * time.Minute) }},
+		{name: "orchestrator", mutate: func(s *domain.SessionRecord) { s.Kind = domain.KindOrchestrator }},
+		{name: "working", mutate: func(s *domain.SessionRecord) { s.Activity.State = domain.ActivityActive }},
+		{name: "needs input", mutate: func(s *domain.SessionRecord) { s.Activity.State = domain.ActivityWaitingInput }},
+		{name: "blocked", mutate: func(s *domain.SessionRecord) { s.Activity.State = domain.ActivityBlocked }},
+		{name: "terminated", mutate: func(s *domain.SessionRecord) { s.IsTerminated = true }},
+		{name: "different failure", failure: "Agent crashed"},
+		{name: "run active", outcome: "running"},
+		{name: "run completed", outcome: "completed"},
+		{name: "session origin detached", detach: true},
+		{name: "run session mismatch", linkOther: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := newTestStore(t)
+			seedProject(t, s, "scheduled")
+			if _, err := s.CreateAutomation(ctx, domain.Automation{ID: "automation", ProjectID: "scheduled", DisplayName: "Hourly", Prompt: "Review", Kind: domain.KindWorker, RRuleText: "FREQ=HOURLY", Timezone: "UTC", Enabled: true, NextRunAt: now.Add(time.Hour), CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			runID := domain.AutomationRunID("run")
+			if _, _, err := s.CreateAutomationRun(ctx, domain.AutomationRun{ID: runID, AutomationID: "automation", ScheduledFor: now.Add(-time.Hour), Status: domain.AutomationRunSpawning, AttemptCount: 1, CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			rec := sampleRecord("scheduled")
+			rec.Kind, rec.Activity.State = domain.KindWorker, domain.ActivityIdle
+			rec.CreatedAt, rec.UpdatedAt = now.Add(-time.Hour), now.Add(-time.Minute)
+			if !tc.detach {
+				rec.AutomationRunID = &runID
+			}
+			if tc.mutate != nil {
+				tc.mutate(&rec)
+			}
+			session, err := s.CreateSession(ctx, rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			linkedSessionID := session.ID
+			if tc.linkOther {
+				other, err := s.CreateSession(ctx, sampleRecord("scheduled"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				linkedSessionID = other.ID
+			}
+			if applied, err := s.MarkAutomationRunRunning(ctx, runID, linkedSessionID, now.Add(-50*time.Minute)); err != nil || !applied {
+				t.Fatalf("mark run running: applied=%v err=%v", applied, err)
+			}
+			failure := tc.failure
+			if failure == "" {
+				failure = unfinished
+			}
+			switch tc.outcome {
+			case "running":
+			case "completed":
+				if applied, err := s.CompleteAutomationRun(ctx, runID, now.Add(-time.Minute)); err != nil || !applied {
+					t.Fatalf("complete run: applied=%v err=%v", applied, err)
+				}
+			default:
+				if applied, err := s.FailAutomationRun(ctx, runID, failure, now.Add(-time.Minute)); err != nil || !applied {
+					t.Fatalf("fail run: applied=%v err=%v", applied, err)
+				}
+			}
+
+			ids, err := s.ListUnfinishedIdleAutomationWorkers(ctx, unfinished, now.Add(-30*time.Minute), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantCandidate {
+				if len(ids) != 1 || ids[0] != session.ID {
+					t.Fatalf("candidates=%v, want %s", ids, session.ID)
+				}
+			} else if len(ids) != 0 {
+				t.Fatalf("candidates=%v, want none", ids)
+			}
+		})
+	}
+
+	t.Run("newest first and limited", func(t *testing.T) {
+		ctx := context.Background()
+		s := newTestStore(t)
+		seedProject(t, s, "scheduled")
+		if _, err := s.CreateAutomation(ctx, domain.Automation{ID: "automation", ProjectID: "scheduled", DisplayName: "Hourly", Prompt: "Review", Kind: domain.KindWorker, RRuleText: "FREQ=HOURLY", Timezone: "UTC", Enabled: true, NextRunAt: now.Add(time.Hour), CreatedAt: now.Add(-200 * time.Hour), UpdatedAt: now.Add(-200 * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		expected := make([]domain.SessionID, 0, 100)
+		var oldest domain.SessionID
+		for i := range 101 {
+			runID := domain.AutomationRunID(fmt.Sprintf("run-%03d", i))
+			if _, _, err := s.CreateAutomationRun(ctx, domain.AutomationRun{ID: runID, AutomationID: "automation", ScheduledFor: now.Add(-time.Duration(i+1) * time.Hour), Status: domain.AutomationRunSpawning, AttemptCount: 1, CreatedAt: now.Add(-time.Duration(i+1) * time.Hour), UpdatedAt: now.Add(-time.Duration(i+1) * time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			rec := sampleRecord("scheduled")
+			rec.Kind, rec.Activity.State = domain.KindWorker, domain.ActivityIdle
+			rec.AutomationRunID = &runID
+			rec.CreatedAt, rec.UpdatedAt = now.Add(-time.Duration(i+1)*time.Hour), now
+			session, err := s.CreateSession(ctx, rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if applied, err := s.MarkAutomationRunRunning(ctx, runID, session.ID, now.Add(-time.Duration(i+1)*time.Hour)); err != nil || !applied {
+				t.Fatalf("mark run running: applied=%v err=%v", applied, err)
+			}
+			if applied, err := s.FailAutomationRun(ctx, runID, unfinished, now.Add(-time.Duration(i)*time.Minute)); err != nil || !applied {
+				t.Fatalf("fail run: applied=%v err=%v", applied, err)
+			}
+			if i < 100 {
+				expected = append(expected, session.ID)
+			} else {
+				oldest = session.ID
+			}
+		}
+
+		ids, err := s.ListUnfinishedIdleAutomationWorkers(ctx, unfinished, now.Add(-30*time.Minute), 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) != len(expected) {
+			t.Fatalf("candidate count=%d, want %d", len(ids), len(expected))
+		}
+		for i := range expected {
+			if ids[i] != expected[i] {
+				t.Fatalf("candidate %d=%s, want %s", i, ids[i], expected[i])
+			}
+		}
+		for _, id := range ids {
+			if id == oldest {
+				t.Fatalf("candidate limit included oldest session %s", oldest)
+			}
+		}
+	})
 }
 
 func TestAutomationPendingCoalescingPreservesOtherDefinitionsAndActiveRuns(t *testing.T) {

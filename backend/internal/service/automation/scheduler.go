@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	dueScanLimit      = 100
-	dispatchScanLimit = 100
-	spawnLease        = 2 * time.Minute
-	maxRunErrorBytes  = 512
+	dueScanLimit            = 100
+	dispatchScanLimit       = 100
+	lateCompletionScanLimit = 100
+	lateCompletionLookback  = 30 * time.Minute
+	spawnLease              = 2 * time.Minute
+	maxRunErrorBytes        = 512
 
 	unfinishedRunMessage = "Did not finish before the next scheduled run"
 )
@@ -38,6 +40,7 @@ type schedulerStore interface {
 	ListDueAutomations(context.Context, time.Time, int64) ([]domain.Automation, error)
 	MaterializeAutomationRuns(context.Context, domain.AutomationID, time.Time, []domain.AutomationRun, time.Time, time.Time, time.Time) (bool, error)
 	AutomationSessionReadyToComplete(context.Context, domain.SessionID, time.Time) (bool, error)
+	ListUnfinishedIdleAutomationWorkers(context.Context, string, time.Time, int64) ([]domain.SessionID, error)
 	ClaimNextAutomationRun(context.Context, time.Time, time.Time) (domain.AutomationRun, bool, error)
 	ListActiveAutomationRuns(context.Context) ([]domain.AutomationRun, error)
 	GetSessionByAutomationRunID(context.Context, domain.AutomationRunID) (domain.SessionRecord, bool, error)
@@ -68,6 +71,9 @@ func (s *Service) Tick(ctx context.Context, at time.Time) error {
 	now := at.UTC()
 	var problems []error
 	if err := s.completeAndAdoptActive(ctx, store, now); err != nil {
+		problems = append(problems, err)
+	}
+	if err := s.closeLateCompletedWorkers(ctx, store, now); err != nil {
 		problems = append(problems, err)
 	}
 	due, err := store.ListDueAutomations(ctx, now, dueScanLimit)
@@ -210,6 +216,35 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			if err := s.materializeDefinition(ctx, store, definition, now); err != nil {
 				problems = append(problems, err)
 			}
+		}
+	}
+	return errors.Join(problems...)
+}
+
+// closeLateCompletedWorkers cleans runtime residue after a worker's historical
+// run failed at supersession but its completion evidence arrived afterward. It
+// deliberately runs only from post-reconciliation Tick passes, never Reconcile,
+// so a slow close cannot hold daemon startup readiness.
+func (s *Service) closeLateCompletedWorkers(ctx context.Context, store schedulerStore, now time.Time) error {
+	if s.spawner == nil {
+		return nil
+	}
+	ids, err := store.ListUnfinishedIdleAutomationWorkers(ctx, unfinishedRunMessage, now.Add(-lateCompletionLookback), lateCompletionScanLimit)
+	if err != nil {
+		return err
+	}
+	var problems []error
+	for _, id := range ids {
+		ready, err := store.AutomationSessionReadyToComplete(ctx, id, now)
+		if err != nil {
+			problems = append(problems, fmt.Errorf("read late automation session %s completion: %w", id, err))
+			continue
+		}
+		if !ready {
+			continue
+		}
+		if _, err := s.spawner.RequestKill(ctx, id); err != nil {
+			problems = append(problems, fmt.Errorf("close late-finished automation session %s: %w", id, err))
 		}
 	}
 	return errors.Join(problems...)

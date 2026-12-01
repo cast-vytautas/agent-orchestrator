@@ -211,6 +211,22 @@ WHERE status = 'pending' AND scheduled_for <= sqlc.arg(now)
         AND newer.scheduled_for <= sqlc.arg(now)
   );
 
+-- Workers whose runs failed at supersession may finish afterward. Select only
+-- their mutually linked, recent idle sessions for a post-start readiness check.
+-- name: ListUnfinishedIdleAutomationWorkers :many
+SELECT s.id
+FROM sessions s
+JOIN automation_runs r ON r.id = s.automation_run_id
+WHERE r.status = 'failed'
+  AND r.error_message = sqlc.arg(failure)
+  AND r.session_id = s.id
+  AND s.kind = 'worker'
+  AND s.is_terminated = 0
+  AND s.activity_state = 'idle'
+  AND s.updated_at >= sqlc.arg(updated_since)
+ORDER BY r.finished_at DESC, r.id DESC
+LIMIT sqlc.arg(page_limit);
+
 -- Idle alone is not completion: a successful durable turn (Chat) or a settled
 -- done report (TUI) is required, with no outstanding work or open PR.
 -- name: AutomationSessionReadyToComplete :one

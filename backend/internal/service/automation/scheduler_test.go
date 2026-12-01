@@ -53,6 +53,32 @@ func (f *schedulerMemoryStore) AutomationSessionReadyToComplete(context.Context,
 	return f.ready, f.readyErr
 }
 
+func (f *schedulerMemoryStore) ListUnfinishedIdleAutomationWorkers(_ context.Context, failure string, since time.Time, limit int64) ([]domain.SessionID, error) {
+	var sessions []domain.SessionRecord
+	for _, session := range f.sessions {
+		if session.AutomationRunID == nil || session.IsTerminated || session.Kind != domain.KindWorker || session.Activity.State != domain.ActivityIdle || session.UpdatedAt.Before(since) {
+			continue
+		}
+		run, ok := f.runs[*session.AutomationRunID]
+		if !ok || run.Status != domain.AutomationRunFailed || run.ErrorMessage != failure || run.SessionID == nil || *run.SessionID != session.ID {
+			continue
+		}
+		sessions = append(sessions, session)
+	}
+	sort.Slice(sessions, func(i, j int) bool {
+		left, right := sessions[i].AutomationRunID, sessions[j].AutomationRunID
+		return f.runs[*left].UpdatedAt.After(f.runs[*right].UpdatedAt)
+	})
+	if int64(len(sessions)) > limit {
+		sessions = sessions[:limit]
+	}
+	out := make([]domain.SessionID, 0, len(sessions))
+	for _, session := range sessions {
+		out = append(out, session.ID)
+	}
+	return out, nil
+}
+
 func (f *schedulerMemoryStore) ClaimNextAutomationRun(_ context.Context, now, lease time.Time) (domain.AutomationRun, bool, error) {
 	for id, run := range f.runs {
 		if run.Status != domain.AutomationRunPending || run.ScheduledFor.After(now) {
@@ -578,6 +604,46 @@ func TestUnfinishedRunReleasesAtNextOccurrence(t *testing.T) {
 				t.Fatalf("spawns=%+v, want today's run", spawner.calls)
 			}
 		})
+	}
+}
+
+func TestUnfinishedWorkerClosesWhenCompletionArrivesAfterRunFailure(t *testing.T) {
+	now := time.Date(2026, time.November, 8, 3, 30, 0, 0, time.UTC)
+	store := newSchedulerStore()
+	store.automations["a"] = domain.Automation{ID: "a", Enabled: true, NextRunAt: now.Add(time.Hour)}
+	runID, sessionID := domain.AutomationRunID("failed"), domain.SessionID("worker")
+	finishedAt := now.Add(-time.Minute)
+	store.runs[runID] = domain.AutomationRun{
+		ID: runID, AutomationID: "a", Status: domain.AutomationRunFailed,
+		SessionID: &sessionID, ScheduledFor: now.Add(-time.Hour), FinishedAt: &finishedAt,
+		ErrorMessage: unfinishedRunMessage, CreatedAt: now.Add(-time.Hour), UpdatedAt: finishedAt,
+	}
+	store.sessions[sessionID] = domain.SessionRecord{
+		ID: sessionID, Kind: domain.KindWorker, Activity: domain.Activity{State: domain.ActivityIdle},
+		AutomationRunID: &runID, CreatedAt: now.Add(-time.Hour), UpdatedAt: now,
+	}
+	spawner := &recordingSpawner{store: store}
+	svc := New(Deps{Store: store, Spawner: spawner, Clock: func() time.Time { return now }})
+
+	if err := svc.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Tick(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if len(spawner.kills) != 0 || store.sessions[sessionID].IsTerminated {
+		t.Fatalf("unfinished worker closed before completion evidence arrived: kills=%v", spawner.kills)
+	}
+
+	store.ready = true
+	if err := svc.Tick(context.Background(), now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if len(spawner.kills) != 1 || spawner.kills[0] != sessionID || !store.sessions[sessionID].IsTerminated {
+		t.Fatalf("late-ready worker was not closed: kills=%v session=%+v", spawner.kills, store.sessions[sessionID])
+	}
+	if got := store.runs[runID]; got.Status != domain.AutomationRunFailed || got.ErrorMessage != unfinishedRunMessage {
+		t.Fatalf("late cleanup rewrote failed run: %+v", got)
 	}
 }
 

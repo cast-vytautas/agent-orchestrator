@@ -20,6 +20,8 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 )
 
+const defaultUsageFinalizerWait = 5 * time.Second
+
 type sessionStore interface {
 	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
 	UpdateSession(ctx context.Context, rec domain.SessionRecord) error
@@ -265,12 +267,13 @@ type Manager struct {
 	// usageFinalizer is late-bound because the usage pipeline is optional. It
 	// receives terminal intent before is_terminated makes the session ineligible
 	// for normal source discovery.
-	usageFinalizer   sessionUsageFinalizer
-	usageReactivator sessionUsageReactivator
-	containers       ports.ContainerReaper
-	projects         projectConfigLoader
-	operationGateMu  sync.RWMutex
-	operationGate    sessionOperationGate
+	usageFinalizer     sessionUsageFinalizer
+	usageFinalizerWait time.Duration
+	usageReactivator   sessionUsageReactivator
+	containers         ports.ContainerReaper
+	projects           projectConfigLoader
+	operationGateMu    sync.RWMutex
+	operationGate      sessionOperationGate
 	// dataDir backs ReconcileSessionOutputType's artifact-dir fallback for
 	// sessions rows created before session_output_type/artifact_dir existed.
 	dataDir string
@@ -323,6 +326,7 @@ func New(store sessionStore, messenger ports.AgentMessenger, opts ...Option) *Ma
 	m := &Manager{
 		store:                       store,
 		window:                      defaultRecentActivityWindow,
+		usageFinalizerWait:          defaultUsageFinalizerWait,
 		clock:                       clock,
 		react:                       newReactionState(),
 		flights:                     map[domain.SessionID]*toolFlight{},
@@ -526,7 +530,7 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 		return err
 	}
 
-	finalizeSessionUsage(ctx, id, terminationLaunch, terminationRevision, finalizer)
+	m.finalizeUsage(ctx, id, terminationLaunch, terminationRevision, finalizer)
 
 	terminated := false
 	var beforeEnd domain.SessionRecord
@@ -1925,7 +1929,7 @@ func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error
 		m.mu.Lock()
 		finalizer := m.usageFinalizer
 		m.mu.Unlock()
-		finalizeSessionUsage(ctx, id, launchID, sessionRevision, finalizer)
+		m.finalizeUsage(ctx, id, launchID, sessionRevision, finalizer)
 
 		const (
 			terminationChanged = iota
@@ -2012,6 +2016,27 @@ func (m *Manager) reapSessionContainers(ctx context.Context, id domain.SessionID
 	if removed > 0 {
 		slog.Default().Info("lifecycle: reaped session containers", "session", id, "removed", removed)
 	}
+}
+
+// finalizeUsage preserves finalization-before-transition ordering without
+// allowing a slow finalizer to consume the termination caller's deadline.
+func (m *Manager) finalizeUsage(
+	ctx context.Context,
+	id domain.SessionID,
+	expectedRuntimeLaunchID string,
+	expectedSessionRevision int64,
+	finalizer sessionUsageFinalizer,
+) {
+	if finalizer == nil {
+		return
+	}
+	wait := m.usageFinalizerWait
+	if wait <= 0 {
+		wait = defaultUsageFinalizerWait
+	}
+	finalizerCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	finalizeSessionUsage(finalizerCtx, id, expectedRuntimeLaunchID, expectedSessionRevision, finalizer)
 }
 
 func finalizeSessionUsage(

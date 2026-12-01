@@ -1942,18 +1942,45 @@ func TestMarkTerminated(t *testing.T) {
 	}
 }
 
+func TestMarkTerminatedUsageFinalizerTimeoutDoesNotPreventTermination(t *testing.T) {
+	m, st, _ := newManager()
+	st.sessions["mer-1"] = working("mer-1")
+	m.usageFinalizerWait = 20 * time.Millisecond
+	finalizer := &fakeUsageFinalizer{store: st, waitForCancellation: true}
+	m.SetUsageFinalizer(finalizer)
+
+	parent, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := m.MarkTerminated(parent, "mer-1")
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("MarkTerminated() error = %v after %s", err, elapsed)
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("MarkTerminated() took %s, want less than 150ms", elapsed)
+	}
+	if err := parent.Err(); err != nil {
+		t.Fatalf("finalizer canceled its parent context: %v", err)
+	}
+	if !st.sessions["mer-1"].IsTerminated {
+		t.Fatal("finalizer deadline prevented durable termination")
+	}
+}
+
 type fakeUsageFinalizer struct {
-	store           *fakeStore
-	calls           int
-	sawTerminated   bool
-	launchID        string
-	sessionRevision int64
-	err             error
-	onFinalize      func(domain.SessionID, string, int64) error
+	store               *fakeStore
+	calls               int
+	sawTerminated       bool
+	launchID            string
+	sessionRevision     int64
+	err                 error
+	waitForCancellation bool
+	onFinalize          func(domain.SessionID, string, int64) error
 }
 
 func (f *fakeUsageFinalizer) FinalizeSession(
-	_ context.Context,
+	ctx context.Context,
 	id domain.SessionID,
 	launchID string,
 	sessionRevision int64,
@@ -1962,6 +1989,10 @@ func (f *fakeUsageFinalizer) FinalizeSession(
 	f.sawTerminated = f.store.sessions[id].IsTerminated
 	f.launchID = launchID
 	f.sessionRevision = sessionRevision
+	if f.waitForCancellation {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	if f.onFinalize != nil {
 		return f.onFinalize(id, launchID, sessionRevision)
 	}
